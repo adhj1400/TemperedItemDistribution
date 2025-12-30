@@ -12,12 +12,30 @@ namespace NPCDistributor {
     void SetDistributionSettings(const DistributionSettings& newSettings) {
         std::unique_lock lock(settingsMutex);
         settings = newSettings;
+
+        // Validate and warn about invalid settings
+        if (settings.temperChanceMin > settings.temperChanceMax) {
+            logger::warn("temperChanceMin ({}) > temperChanceMax ({}), swapping values", settings.temperChanceMin,
+                         settings.temperChanceMax);
+            std::swap(settings.temperChanceMin, settings.temperChanceMax);
+        }
+
+        if (settings.temperChanceMin < 0.0f || settings.temperChanceMin > 1.0f) {
+            logger::warn("temperChanceMin ({}) out of range [0.0, 1.0], clamping", settings.temperChanceMin);
+            settings.temperChanceMin = std::clamp(settings.temperChanceMin, 0.0f, 1.0f);
+        }
+
+        if (settings.temperChanceMax < 0.0f || settings.temperChanceMax > 1.0f) {
+            logger::warn("temperChanceMax ({}) out of range [0.0, 1.0], clamping", settings.temperChanceMax);
+            settings.temperChanceMax = std::clamp(settings.temperChanceMax, 0.0f, 1.0f);
+        }
+
         logger::info(
             "Distribution settings updated: Fine=Lv{}, Superior=Lv{}, Exquisite=Lv{}, Flawless=Lv{}, Epic=Lv{}, "
-            "Legendary=Lv{}, Chance={:.0f}%-{:.0f}%",
+            "Legendary=Lv{}, Chance={:.0f}%-{:.0f}%, Armors={}, Weapons={}",
             settings.fineLevel, settings.superiorLevel, settings.exquisiteLevel, settings.flawlessLevel,
-            settings.epicLevel, settings.legendaryLevel, settings.temperChanceMin * 100,
-            settings.temperChanceMax * 100);
+            settings.epicLevel, settings.legendaryLevel, settings.temperChanceMin * 100, settings.temperChanceMax * 100,
+            settings.enableArmors, settings.enableWeapons);
     }
 
     bool IsAlreadyProcessed(RE::FormID a_formID) {
@@ -93,19 +111,20 @@ namespace NPCDistributor {
 
         // Scale tempering quality with NPC level
         // Add some randomness for variety
-        std::random_device rd;
-        std::mt19937 gen(rd());
+        thread_local std::mt19937 gen(std::random_device{}());
         std::uniform_real_distribution<float> dist(0.0f, 0.1f);
         float randomBonus = dist(gen);
 
-        if (level >= settings.legendaryLevel) return std::min(1.6f + randomBonus, 1.7f);  // Legendary+
-        if (level >= settings.epicLevel) return 1.5f + randomBonus;                       // Epic
-        if (level >= settings.flawlessLevel) return 1.4f + randomBonus;                   // Flawless
-        if (level >= settings.exquisiteLevel) return 1.3f + randomBonus;                  // Exquisite
-        if (level >= settings.superiorLevel) return 1.2f + randomBonus;                   // Superior
-        if (level >= settings.fineLevel) return 1.1f + randomBonus;                       // Fine
+        // Check each tier in descending order, skip disabled tiers (set to -1)
+        if (settings.legendaryLevel >= 0 && level >= settings.legendaryLevel)
+            return std::min(1.6f + randomBonus, 1.7f);                                                    // Legendary+
+        if (settings.epicLevel >= 0 && level >= settings.epicLevel) return 1.5f + randomBonus;            // Epic
+        if (settings.flawlessLevel >= 0 && level >= settings.flawlessLevel) return 1.4f + randomBonus;    // Flawless
+        if (settings.exquisiteLevel >= 0 && level >= settings.exquisiteLevel) return 1.3f + randomBonus;  // Exquisite
+        if (settings.superiorLevel >= 0 && level >= settings.superiorLevel) return 1.2f + randomBonus;    // Superior
+        if (settings.fineLevel >= 0 && level >= settings.fineLevel) return 1.1f + randomBonus;            // Fine
 
-        return 1.1f + randomBonus * 0.5f;  // Fine tempering even for level 1 NPCs
+        return 1.0f;  // No tempering if all tiers disabled or below minimum level
     }
 
     float CalculateTemperChance(RE::Actor* a_actor) {
@@ -140,11 +159,14 @@ namespace NPCDistributor {
             extraList->Add(extraHealth);
             logger::trace("Added ExtraHealth {} to item {:08X}", a_health, a_entry->object->GetFormID());
         } else {
-            // Don't override if already tempered
-            if (extraHealth->health <= 1.0f) {
-                extraHealth->health = a_health;
-                logger::trace("Updated ExtraHealth {} for item {:08X}", a_health, a_entry->object->GetFormID());
+            // Don't override if already tempered (health > 1.0 means already tempered)
+            if (extraHealth->health > 1.0f) {
+                logger::trace("Item {:08X} already tempered ({}), skipping", a_entry->object->GetFormID(),
+                              extraHealth->health);
+                return;
             }
+            extraHealth->health = a_health;
+            logger::trace("Updated ExtraHealth {} for item {:08X}", a_health, a_entry->object->GetFormID());
         }
     }
 
@@ -165,8 +187,7 @@ namespace NPCDistributor {
         }
 
         float temperChance = CalculateTemperChance(a_actor);
-        std::random_device rd;
-        std::mt19937 gen(rd());
+        thread_local std::mt19937 gen(std::random_device{}());
         std::uniform_real_distribution<float> chanceDist(0.0f, 1.0f);
 
         int itemsTempered = 0;
